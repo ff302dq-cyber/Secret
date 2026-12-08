@@ -8,6 +8,7 @@
   2. Bot 还没回复 -> 直接不回（还没调模型的话连钱都不花）
   3. Bot 已经回复 -> 把 Bot 自己那几条也撤掉（含分段回复）
 兼容消息合并插件：合并后的回复会关联到这一批里的每条原消息，撤其中任意一条都算。
+引用某条消息再唤醒 Bot 时，回复同时关联到被引用的那条：被引用消息撤回，回复照样撤掉。
 群里普通聊天消息的撤回不受影响；开了主动回复的 Bot 只撤自己的回复，不报错。
 
 依赖：OneBot v11 实现端（NapCat / SnowLuma 等）支持 group_recall / friend_recall 通知、delete_msg、
@@ -32,6 +33,10 @@ try:
     from astrbot.api.message_components import At
 except Exception:  # pragma: no cover
     At = None
+try:
+    from astrbot.api.message_components import Reply
+except Exception:  # pragma: no cover
+    Reply = None
 
 # 仿 AstrBot 真实报错：“LLM 响应错误: {detail}”，detail 仿上游 OpenAI 兼容接口的报错格式
 DEFAULT_TEMPLATES = [
@@ -58,7 +63,7 @@ KEEP_SECONDS = 300  # 记录保留 5 分钟，QQ 撤回窗口只有 2 分钟，�
 GROUP, PRIVATE = "group", "private"
 
 
-@register("astrbot_plugin_recall_sync", "junjun", "消息撤回同步", "1.9.1")
+@register("astrbot_plugin_recall_sync", "junjun", "消息撤回同步", "1.9.2")
 class RecallSync(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -66,6 +71,9 @@ class RecallSync(Star):
         self.clients = {}      # self_id -> OneBot client
         self.woken = {}        # key -> 时间  对 Bot 说的消息
         self.pending = {}      # key -> {kind, tid, self_id, t_start, t_end, ids, revoked}
+        # 被引用消息 -> 引用它唤醒 Bot 的那些回复记录。防“先发违规内容，再引用它叫 Bot，
+        # 然后撤回违规内容”绕过：撤掉被引用的那条，Bot 基于它的回复也一起撤
+        self.linked = {}       # key -> [p, ...]
         self.recalled = {}     # key -> 撤回时间
         self.errored = set()   # 已经为它报过错的消息
         self.claimed = set()   # 已认领的 Bot 消息 id，防止两条回复抢同一条
@@ -87,7 +95,7 @@ class RecallSync(Star):
         try:
             if not self._on(event):
                 return False
-            return any(k in self.recalled for k in self._source_keys(event))
+            return any(k in self.recalled for k in self._all_keys(event))
         except Exception:
             return False
 
@@ -101,6 +109,7 @@ class RecallSync(Star):
         keys = self._source_keys(event)
         if not keys:
             return
+        all_keys = self._all_keys(event)
         now = time.time()
         p = next((self.pending[k] for k in keys if k in self.pending), None)
         if p is None:
@@ -116,14 +125,13 @@ class RecallSync(Star):
             }
         else:
             p["t_end"] = now
-        for k in keys:
-            self.pending[k] = p
+        self._bind(event, p)
 
         ids = [str(i) for i in (message_ids or []) if i]
         for i in ids:
             self.claimed.add(i)
         if not ids:
-            if not any(k in self.recalled for k in keys):
+            if not any(k in self.recalled for k in all_keys):
                 await asyncio.sleep(float(self._c("lookup_delay", 0.5)))
             win = dict(p, t_start=t_start or p["t_start"], t_end=now)
             ids = await self._find_bot_msgs(win)
@@ -133,7 +141,7 @@ class RecallSync(Star):
                 await self._call(p["self_id"], "delete_msg", message_id=int(i))
             return
         p["ids"].extend(i for i in ids if i not in p["ids"])
-        hit = next((k for k in keys if k in self.recalled), None)
+        hit = next((k for k in all_keys if k in self.recalled), None)
         if hit:
             await self._revoke(hit, p)
 
@@ -204,6 +212,57 @@ class RecallSync(Star):
     def _source_keys(self, event: AstrMessageEvent) -> list:
         self_id = event.get_self_id()
         return [self._key(self_id, i) for i in self._source_ids(event)]
+
+    @classmethod
+    def _quoted_ids(cls, event: AstrMessageEvent) -> list:
+        """这条事件引用（回复）了哪些消息。引用的内容会进上下文，所以也算回复的“源消息”。"""
+        ids = []
+        if Reply is not None:
+            try:
+                for comp in event.get_messages():
+                    if isinstance(comp, Reply):
+                        rid = getattr(comp, "id", None)
+                        if rid not in (None, "", 0, "0"):
+                            ids.append(str(rid))
+            except Exception:
+                pass
+        try:
+            raw = getattr(event.message_obj, "raw_message", None)
+            if isinstance(raw, dict):
+                rid = cls._reply_target(raw.get("message"))
+                if rid not in (None, "", "0"):
+                    ids.append(str(rid))
+        except Exception:
+            pass
+        try:
+            extra = event.get_extra("combined_reply_ids")
+            if isinstance(extra, (list, tuple)):
+                ids.extend(str(i) for i in extra if i)
+        except Exception:
+            pass
+        own = set(cls._source_ids(event))
+        out = []
+        for i in ids:
+            if i not in own and i not in out:
+                out.append(i)
+        return out
+
+    def _quote_keys(self, event: AstrMessageEvent) -> list:
+        self_id = event.get_self_id()
+        return [self._key(self_id, i) for i in self._quoted_ids(event)]
+
+    def _all_keys(self, event: AstrMessageEvent) -> list:
+        """自己的消息 id + 引用的消息 id，任意一条撤回都算源消息被撤回。"""
+        return self._source_keys(event) + self._quote_keys(event)
+
+    def _bind(self, event: AstrMessageEvent, p):
+        """把回复记录挂到源消息上；引用的消息单独挂，一条消息可以被好几次唤醒引用。"""
+        for k in self._source_keys(event):
+            self.pending[k] = p
+        for k in self._quote_keys(event):
+            lst = self.linked.setdefault(k, [])
+            if all(x is not p for x in lst):
+                lst.append(p)
 
     def _remember_client(self, event: AstrMessageEvent):
         bot = getattr(event, "bot", None)
@@ -277,13 +336,19 @@ class RecallSync(Star):
     def _mark_woken(self, event: AstrMessageEvent):
         if self._is_wake(event):
             now = time.time()
-            for key in self._source_keys(event):
+            for key in self._all_keys(event):
                 self.woken.setdefault(key, now)
 
     def _gc(self):
         now = time.time()
         for k in [k for k, v in self.pending.items() if now - v["t_start"] > KEEP_SECONDS]:
             self.pending.pop(k, None)
+        for k in list(self.linked):
+            alive = [p for p in self.linked[k] if now - p["t_start"] <= KEEP_SECONDS]
+            if alive:
+                self.linked[k] = alive
+            else:
+                self.linked.pop(k, None)
         for d in (self.woken, self.recalled):
             for k in [k for k, t in d.items() if now - t > KEEP_SECONDS]:
                 d.pop(k, None)
@@ -357,36 +422,44 @@ class RecallSync(Star):
 
         # 报错：撤回的是对 Bot 说的话，且是本人撤回（管理员撤别人的默认不报）
         # Bot 还没发出回复时是否报错，由 error_when_no_reply 决定
-        p = self.pending.get(key)
+        # 这条消息自己触发的回复 + 引用它唤醒 Bot 得到的回复
+        ps = []
+        for x in [self.pending.get(key), *self.linked.get(key, ())]:
+            if x is not None and all(x is not y for y in ps):
+                ps.append(x)
+        sent = [x for x in ps if x["t_end"] is not None]
+        sending = [x for x in ps if x["t_end"] is None]
         # 引用了被撤回消息的 Bot 回复（forw、引用回复等），不管走的哪条发送路径，直接撤
         quoted = [
             e["mid"] for e in self.sent_log.get(self_id, ())
             if e["reply_to"] == mid and not e["err"] and e["mid"] not in self.error_ids
         ]
-        if quoted and not (p and p["t_end"] is not None):
+        if quoted and not sent:
             self.claimed.update(quoted)
             await asyncio.gather(
                 *(self._call(self_id, "delete_msg", message_id=int(i)) for i in quoted)
             )
             if self._c("debug", False):
                 logger.info(f"[RecallSync] revoked {len(quoted)} quoting message(s) for {key}")
-        if p and quoted:
-            p["ids"].extend(i for i in quoted if i not in p["ids"])
+        if quoted:
+            for x in ps:
+                x["ids"].extend(i for i in quoted if i not in x["ids"])
         should_err = (
             key in self.woken
-            and (p is not None or quoted or self._c("error_when_no_reply", False))
+            and (ps or quoted or self._c("error_when_no_reply", False))
             and (operator == user_id or not self._c("ignore_admin_recall", True))
         )
 
-        if p and p["t_end"] is not None:
+        if sent:
             # 回复已发出：先撤回复（几十毫秒），撤完立刻报错，免得报错被当成回复一起撤掉
-            await self._revoke(key, p)
+            await asyncio.gather(*(self._revoke(key, x) for x in sent))
             if should_err:
                 self._error_once(key, self_id, kind, tid)
-        elif p:
+        elif sending:
             # 回复正在发送中：等发完、撤掉之后再报错
             if should_err:
-                p["error_after"] = (key, self_id, kind, tid)
+                for x in sending:
+                    x["error_after"] = (key, self_id, kind, tid)
         elif should_err:
             # 还没回复（或者引用回复已经撤掉）：直接报错
             self._error_once(key, self_id, kind, tid)
@@ -443,7 +516,7 @@ class RecallSync(Star):
         delay = float(self._c("pre_delay_max", 0) or 0)
         if delay > 0:
             await asyncio.sleep(random.uniform(delay * 0.4, delay))
-        if any(k in self.recalled for k in self._source_keys(event)):
+        if any(k in self.recalled for k in self._all_keys(event)):
             event.stop_event()
 
     # ---------- 3. 发送前：已撤回就不发，否则登记 ----------
@@ -462,7 +535,7 @@ class RecallSync(Star):
         if not keys:
             return
 
-        if any(k in self.recalled for k in keys):
+        if any(k in self.recalled for k in self._all_keys(event)):
             try:
                 event.clear_result()
             except Exception:
@@ -480,8 +553,8 @@ class RecallSync(Star):
             "ids": [],
             "revoked": False,
         }
-        for k in keys:  # 合并消息：一批原消息共用同一份回复记录
-            self.pending[k] = p
+        # 合并消息：一批原消息共用同一份回复记录；引用的消息也挂上
+        self._bind(event, p)
 
     # ---------- 4. 发送后：找出 Bot 刚发的消息 id ----------
 
@@ -494,7 +567,7 @@ class RecallSync(Star):
         if not p or p["t_end"] is not None:
             return
         p["t_end"] = time.time()
-        asyncio.create_task(self._claim_later(keys, p))
+        asyncio.create_task(self._claim_later(self._all_keys(event), p))
 
     async def _claim_later(self, keys, p):
         recalled_already = any(k in self.recalled for k in keys)
